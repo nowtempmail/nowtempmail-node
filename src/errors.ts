@@ -16,6 +16,7 @@
  *    with credentials in it.
  */
 
+import type { Mailbox } from "./mailbox.js";
 import type {
   PlanId,
   ProblemCode,
@@ -35,6 +36,7 @@ export type LocalErrorCode =
   | "connection_error"
   | "browser_use_refused"
   | "mailbox_may_exist"
+  | "mailbox_not_ready"
   | "webhook_signature"
   | "webhook_config"
   | "config_error";
@@ -216,7 +218,8 @@ export class BrowserUseRefusedError extends NowTempMailError {
 }
 
 /**
- * A mailbox creation failed in transport after the request was sent.
+ * A mailbox creation failed in transport, or its successful response could
+ * not be read/validated after the request was sent.
  *
  * POST /v1/mailboxes is the only call that consumes daily quota, and the API has
  * no idempotency key, so this SDK will not retry it. The mailbox may well exist
@@ -227,12 +230,34 @@ export class MailboxMayExistError extends NowTempMailError {
   constructor(cause: unknown) {
     super(
       "mailbox_may_exist",
-      "Mailbox creation failed in transport after the request was sent. The " +
+      "Mailbox creation did not return a usable response after the request was sent. The " +
         "mailbox may exist and daily quota may already be consumed. This call is " +
         "not retried automatically because it is the only metered endpoint and " +
         "the API has no idempotency key. Check GET /v1/me before retrying.",
       { cause },
     );
+  }
+}
+
+/**
+ * Creation succeeded but all confirmation reads failed. The mailbox is known,
+ * and quota may already be consumed. Refresh or delete this handle rather than
+ * creating another mailbox. This only describes API readability, not delivery.
+ */
+export class MailboxNotReadyError extends NowTempMailError {
+  readonly address: string;
+  readonly mailbox: Mailbox;
+
+  constructor(mailbox: Mailbox) {
+    super("mailbox_not_ready",
+      "Mailbox creation succeeded, but readability could not be confirmed. " +
+      "Refresh or delete the existing mailbox; do not create another automatically.");
+    this.address = mailbox.address;
+    this.mailbox = mailbox;
+    // A recovery handle can include an address and configured webhook URL.
+    // Do not expose it accidentally in generic JSON error logging or reports.
+    Object.defineProperty(this, "address", { enumerable: false });
+    Object.defineProperty(this, "mailbox", { enumerable: false });
   }
 }
 

@@ -22,10 +22,10 @@
  * 2. **Because it is shared, waits are watermarked per test.** `inbox` carries a
  *    watermark that a per-test auto fixture re-stamps at the start of every test,
  *    and `waitForCode()`/`waitForMessage()` default the filter's `after` to it.
- *    Without that, test #7 happily resolves with the code test #3 triggered and
- *    the suite passes while testing nothing. See {@link computeWatermark}.
- * 3. **Trace attachments are redacted by default.** Subject, sender, timestamp
- *    and extracted codes go into the report; bodies and links do not. See
+ *    It also captures existing message IDs before a test can trigger email,
+ *    preventing same-second stale matches. See {@link applyWatermark}.
+ * 3. **Trace attachments are redacted by default.** Only timestamps and counts
+ *    go into the report; sender, subject, IDs, codes, bodies and links do not. See
  *    {@link redactForTrace}.
  *
  * `@playwright/test` is an **optional** peer. This module loads it lazily and
@@ -39,6 +39,7 @@ import path from "node:path";
 
 import { ConfigError } from "../errors.js";
 import { NowTempMail } from "../client.js";
+import { createFixtureMailbox } from "../fixture-mailbox.js";
 import type { ClientOptions } from "../client.js";
 import type { Mailbox, MessageFilter } from "../mailbox.js";
 import type { Message } from "../message.js";
@@ -78,7 +79,7 @@ export interface NtmOptions extends ClientOptions {
   /** Default `https://nowtempmail.com`. */
   baseUrl?: string;
   /**
-   * Put message bodies and links into the Playwright report.
+   * Put sensitive message contents (including codes and links) into the Playwright report.
    *
    * **Default `false`, and leaving it that way is the right call in CI.** See
    * {@link redactForTrace} for why.
@@ -89,8 +90,7 @@ export interface NtmOptions extends ClientOptions {
   /**
    * How far back of the test's start instant the per-test watermark is placed,
    * in ms. Default {@link DEFAULT_WATERMARK_SKEW_MS}. Raise it if your CI clock
-   * runs ahead of the API's; lower it to zero if two tests in the same file
-   * trigger mail so close together that a 1s window is ambiguous.
+   * runs ahead of the API's. Existing IDs also distinguish same-second mail.
    */
   watermarkSkewMs?: number;
 }
@@ -137,10 +137,14 @@ export function computeWatermark(
 export function applyWatermark(
   filter: MessageFilter | undefined,
   watermark: Date,
+  baseline?: ReadonlySet<string>,
 ): MessageFilter {
   const next: MessageFilter = { ...(filter ?? {}) };
-  if (next.ignoreExisting) return next;
-  if (next.after === undefined) next.after = watermark;
+  if (next.ignoreExisting || next.after !== undefined) return next;
+  next.after = watermark;
+  if (baseline !== undefined) {
+    next.excludeMessageIds = new Set([...baseline, ...(next.excludeMessageIds ?? [])]);
+  }
   return next;
 }
 
@@ -168,6 +172,7 @@ export interface RedactedTracePayload {
   subject: string;
   receivedAt: string;
   verificationCodes: string[];
+  verificationCodeCount: number;
   /** How many links the body contained. The links themselves are the secret. */
   linkCount: number;
   bodyChars: number;
@@ -178,9 +183,10 @@ export interface RedactedTracePayload {
 }
 
 const REDACTED_NOTE =
-  "Bodies and links are omitted. A Playwright trace is a shareable CI artifact " +
-  "and a password-reset link inside one is a live credential, not a log line. " +
-  "Set ntmOptions.attachBody = true to include them.";
+  "Sender, subject, message ID, verification codes, bodies and links are omitted. " +
+  "Use counts and timestamps for diagnostics. Opting into ntmOptions.attachBody " +
+  "exposes sensitive message content; do not enable it in shared CI artifacts. " +
+  "Other Playwright traces, screenshots and assertions can still contain secrets.";
 
 const REDACTED_NOTE_NO_BODY =
   "No body was fetched: waitForCode() resolves from the message summary, because " +
@@ -188,24 +194,16 @@ const REDACTED_NOTE_NO_BODY =
   REDACTED_NOTE;
 
 const UNREDACTED_NOTE =
-  "ntmOptions.attachBody is true, so this attachment contains the full message " +
-  "body and every link in it. Treat this trace as a secret: a password-reset or " +
-  "magic-link URL in here is a live credential that anyone with the artifact can " +
-  "spend.";
+  "ntmOptions.attachBody is true, so this attachment includes sensitive message " +
+  "content, identifiers, codes and any fetched body and links. Treat this trace " +
+  "as a secret: a verification code or password-reset URL may be a live credential.";
 
 /**
  * Build the report payload for a matched message.
  *
- * **Redacted by default.** Subject, sender, `receivedAt` and the extracted codes
- * are enough to debug "the wrong mail matched", which is the only failure a
- * trace is really asked about. Bodies and links are not, and a trace is the
- * wrong place to keep them: it is zipped into a CI artifact, downloaded by
- * whoever has repo read access, and pasted into issues. A password-reset link
- * inside one is a live credential with a working expiry.
- *
- * The codes are attached deliberately even though they are secrets — a
- * verification code is single-use, already consumed by the time the trace is
- * read, and it is the one value you cannot debug an OTP flow without.
+ * **Redacted by default.** Email metadata and codes can contain credentials or
+ * private information; only counts and timestamps belong in shareable CI artifacts.
+ * Explicit attachBody opts into sensitive data for local diagnostics.
  */
 export function redactForTrace(
   message: TraceMessageLike,
@@ -219,11 +217,12 @@ export function redactForTrace(
 
   const payload: RedactedTracePayload = {
     redacted: !attachBody,
-    id: message.id ?? null,
-    from: message.from,
-    subject: message.subject,
+    id: attachBody ? message.id ?? null : null,
+    from: attachBody ? message.from : "[redacted]",
+    subject: attachBody ? message.subject : "[redacted]",
     receivedAt: message.receivedAt.toISOString(),
-    verificationCodes: [...message.verificationCodes],
+    verificationCodes: attachBody ? [...message.verificationCodes] : [],
+    verificationCodeCount: message.verificationCodes.length,
     linkCount: links.length,
     bodyChars: (text?.length ?? 0) + (html?.length ?? 0),
     note: attachBody ? UNREDACTED_NOTE : bodyFetched ? REDACTED_NOTE : REDACTED_NOTE_NO_BODY,
@@ -271,6 +270,9 @@ function collectLinks(message: TraceMessageLike): URL[] {
  */
 interface InboxContext {
   watermark: Date;
+  baseline?: ReadonlySet<string>;
+  baselineFailed?: boolean;
+  sharedMailbox?: Mailbox;
   testInfo: TestInfo | null;
   attachBody: boolean;
   watermarkSkewMs: number;
@@ -335,6 +337,11 @@ export class TestInbox {
     return this.#ctx.watermark;
   }
 
+  /** Capture IDs before an action that triggers a second email within this test. */
+  async snapshotMessageIds(): Promise<ReadonlySet<string>> {
+    return this.mailbox.snapshotMessageIds();
+  }
+
   async refresh(): Promise<Mailbox> {
     return this.mailbox.refresh();
   }
@@ -351,12 +358,14 @@ export class TestInbox {
   /**
    * Wait for a verification code from **this test's** mail.
    *
-   * `filter.after` defaults to {@link TestInbox.watermark}, so a code triggered
-   * by an earlier test in the same worker is invisible here. Pass `after`
-   * yourself, or `ignoreExisting: true`, to override that.
+   * `filter.after` defaults to {@link TestInbox.watermark}, and existing
+   * message IDs at setup are excluded. Delayed unrelated mail still needs a
+   * correlation filter or freshInbox. Pass an explicit `after` or
+   * `ignoreExisting: true` to override those fixture defaults.
    */
   async waitForCode(filter: MessageFilter = {}): Promise<string> {
-    const resolved = applyWatermark(filter, this.#ctx.watermark);
+    this.#assertBaseline();
+    const resolved = applyWatermark(filter, this.#ctx.watermark, this.#ctx.baseline);
 
     // `waitForCode` resolves with a bare string, but the report needs the
     // message it came from. Rather than spend a request fetching the body back
@@ -383,9 +392,22 @@ export class TestInbox {
 
   /** Wait for a message from **this test's** mail. Watermarked like {@link waitForCode}. */
   async waitForMessage(filter: MessageFilter = {}): Promise<Message> {
-    const message = await this.mailbox.waitForMessage(applyWatermark(filter, this.#ctx.watermark));
+    this.#assertBaseline();
+    const message = await this.mailbox.waitForMessage(
+      applyWatermark(filter, this.#ctx.watermark, this.#ctx.baseline),
+    );
     await this.#attach(message);
     return message;
+  }
+
+  /** Never silently fall back to timestamp-only matching after a failed snapshot. */
+  #assertBaseline(): void {
+    if (this.#ctx.baselineFailed) {
+      throw new ConfigError(
+        "Could not capture this test's shared inbox baseline; refusing to wait for possibly stale email. " +
+        "Check mailbox expiry or API availability, or use freshInbox for a separate mailbox.",
+      );
+    }
   }
 
   /** Attaching to the report must never be the reason a passing test fails. */
@@ -447,9 +469,9 @@ export interface NtmWorkerFixtures {
    * The cost of sharing is that the address is not unique to a test, so **tests
    * must disambiguate on content, not on address.** That is handled for you:
    * `waitForCode()` and `waitForMessage()` default their `after` boundary to a
-   * watermark re-stamped at the start of every test, so a code from an earlier
-   * test is not a candidate. Add `subject` or `from` to the filter when two
-   * tests in the same file trigger mail from the same sender within a second.
+   * watermark re-stamped at the start of every test and exclude the message
+   * IDs already present. Late mail from a previous test may still arrive after
+   * the baseline; use a correlation filter or freshInbox where isolation matters.
    *
    * Not deleted on teardown: the quota is already spent either way, and leaving
    * it to expire means a post-mortem can still read what actually arrived.
@@ -560,17 +582,32 @@ function buildTest(base: BaseTestType): NowTempMailTestType {
 
     /**
      * The whole reason a shared `inbox` is usable. Runs before every test, moves
-     * the watermark to this test's start, and points the inbox at this test's
-     * report. Nothing else in this module makes a network call to do it.
+     * the watermark to this test's start, captures existing message IDs, and
+     * points the inbox at this test's report. No mailbox/network call until
+     * the shared inbox has actually been requested. Once requested, each
+     * subsequent test in that worker snapshots history (pages of up to 100),
+     * even if it does not itself use inbox. Keeping inbox worker-scoped
+     * preserves its usability from other worker fixtures.
      */
     _ntmTestStamp: [
       async ({ _ntmContext }, use, testInfo) => {
         _ntmContext.watermark = computeWatermark(Date.now(), _ntmContext.watermarkSkewMs);
         _ntmContext.testInfo = testInfo;
         try {
+          _ntmContext.baselineFailed = false;
+          try {
+            _ntmContext.baseline = await _ntmContext.sharedMailbox?.snapshotMessageIds();
+          } catch {
+            // An expired shared mailbox must not break unrelated tests or freshInbox,
+            // but waiting through the shared handle would risk a stale match.
+            _ntmContext.baselineFailed = true;
+            _ntmContext.baseline = undefined;
+          }
           await use();
         } finally {
           _ntmContext.testInfo = null;
+          _ntmContext.baseline = undefined;
+          _ntmContext.baselineFailed = false;
         }
       },
       { auto: true },
@@ -578,14 +615,30 @@ function buildTest(base: BaseTestType): NowTempMailTestType {
 
     inbox: [
       async ({ ntm, ntmOptions, _ntmContext }, use) => {
-        const mailbox = await ntm.mailboxes.create(ntmOptions.mailbox ?? {});
-        await use(new TestInbox(mailbox, _ntmContext));
+        const mailbox = await createFixtureMailbox(ntm, ntmOptions.mailbox ?? {});
+        // On the first use (after the auto test stamp), capture IDs before
+        // exposing this lazily created worker mailbox to user fixtures or tests.
+        try {
+          _ntmContext.baseline = await mailbox.snapshotMessageIds();
+        } catch (error) {
+          // The worker fixture has not exposed this handle to any test yet.
+          await mailbox.delete().catch(() => undefined);
+          throw error;
+        }
+        _ntmContext.sharedMailbox = mailbox;
+        try {
+          await use(new TestInbox(mailbox, _ntmContext));
+        } finally {
+          _ntmContext.sharedMailbox = undefined;
+          _ntmContext.baseline = undefined;
+          _ntmContext.baselineFailed = false;
+        }
       },
       { scope: "worker" },
     ],
 
     freshInbox: async ({ ntm, ntmOptions }, use, testInfo) => {
-      const mailbox = await ntm.mailboxes.create(ntmOptions.mailbox ?? {});
+      const mailbox = await createFixtureMailbox(ntm, ntmOptions.mailbox ?? {});
       const inbox = new TestInbox(mailbox, {
         // A fresh mailbox needs no watermark: every message in it is this test's.
         watermark: mailbox.createdAt,

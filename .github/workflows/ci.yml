@@ -56,20 +56,7 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Test
-        run: npm run test
-
-      - name: Build
-        run: npm run build
-
-      # publint + attw: catches a broken `exports` map, a CJS build that claims
-      # to be ESM, and type declarations that resolve under `node16` but not
-      # `bundler`. All three are invisible until a consumer hits them.
-      - name: Lint package
-        run: npm run lint:package
-
-      - name: Size budget
-        run: npm run size
+      # Build before testing the CLI; verify also installs the packed tarball in
+      # a clean consumer, runs the real Playwright fixtures, and checks types/size.
+      - name: Verify
+        run: npm run verify

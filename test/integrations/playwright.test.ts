@@ -23,6 +23,8 @@ import {
   traceAttachment,
 } from "../../src/playwright/index.js";
 import { NowTempMail } from "../../src/client.js";
+import { createFixtureMailbox } from "../../src/fixture-mailbox.js";
+import { MailboxNotReadyError, NowTempMailError } from "../../src/errors.js";
 import type { Mailbox } from "../../src/mailbox.js";
 import { MOCK_KEY, createMockApi } from "../helpers/mock-api.js";
 import type { MockApi } from "../helpers/mock-api.js";
@@ -108,6 +110,19 @@ describe("applyWatermark", () => {
     expect(resolved.after).toBeUndefined();
   });
 
+  it("combines the default baseline with caller exclusions, without mutating either", () => {
+    const baseline = new Set(["old"]);
+    const input = { excludeMessageIds: ["another"] };
+    const resolved = applyWatermark(input, watermark, baseline);
+    expect(new Set(resolved.excludeMessageIds)).toEqual(new Set(["old", "another"]));
+    expect(baseline).toEqual(new Set(["old"]));
+    expect(input.excludeMessageIds).toEqual(["another"]);
+    expect(applyWatermark({ ...input, after: new Date(0) }, watermark, baseline)
+      .excludeMessageIds).toEqual(["another"]);
+    expect(applyWatermark({ ...input, ignoreExisting: true }, watermark, baseline)
+      .excludeMessageIds).toEqual(["another"]);
+  });
+
   it("preserves every other filter key and does not mutate the input", () => {
     const input = { subject: "verify", timeoutMs: 5_000 };
     const resolved = applyWatermark(input, watermark);
@@ -135,14 +150,15 @@ const messageWithBody = {
 };
 
 describe("redactForTrace — redacted by default", () => {
-  it("keeps subject, sender, receivedAt and codes", () => {
+  it("keeps only timestamp and counts, never actual IDs or message metadata", () => {
     const payload = redactForTrace(messageWithBody);
     expect(payload.redacted).toBe(true);
-    expect(payload.id).toBe("msg_0001");
-    expect(payload.from).toBe("Acme Security <no-reply@acme.test>");
-    expect(payload.subject).toBe("Confirm your sign-in");
+    expect(payload.id).toBeNull();
+    expect(payload.from).toBe("[redacted]");
+    expect(payload.subject).toBe("[redacted]");
     expect(payload.receivedAt).toBe(new Date(1_786_097_700_000).toISOString());
-    expect(payload.verificationCodes).toEqual(["482913"]);
+    expect(payload.verificationCodes).toEqual([]);
+    expect(payload.verificationCodeCount).toBe(1);
   });
 
   it("omits the body and the link, but says how many links there were", () => {
@@ -166,10 +182,12 @@ describe("redactForTrace — redacted by default", () => {
     expect(body).not.toContain("Your code is 482913. Or continue here");
     expect(body).not.toContain("<a href");
 
-    // ...while still carrying everything needed to debug a wrong match.
-    expect(body).toContain("Confirm your sign-in");
-    expect(body).toContain("no-reply@acme.test");
-    expect(body).toContain("482913");
+    // Metadata and extracted codes are also sensitive.
+    expect(body).not.toContain("Confirm your sign-in");
+    expect(body).not.toContain("no-reply@acme.test");
+    expect(body).not.toContain("482913");
+    expect(body).not.toContain("msg_0001");
+    expect(JSON.parse(body).verificationCodeCount).toBe(1);
   });
 
   it("explains itself in the payload", () => {
@@ -196,6 +214,7 @@ describe("redactForTrace — attachBody: true", () => {
   it("includes the body, the HTML and the links", () => {
     const payload = redactForTrace(messageWithBody, { attachBody: true });
     expect(payload.redacted).toBe(false);
+    expect(payload.verificationCodes).toEqual(["482913"]);
     expect(payload.text).toContain(RESET_LINK);
     expect(payload.html).toContain("<a href");
     expect(payload.links).toEqual([RESET_LINK]);
@@ -225,6 +244,44 @@ describe("redactForTrace — attachBody: true", () => {
 /* -------------------------------------------------------------------------- */
 /* TestInbox — the watermark in action                                        */
 /* -------------------------------------------------------------------------- */
+
+describe("fixture mailbox creation", () => {
+  it("deletes the known mailbox upon strict readiness setup failure and rethrows it", async () => {
+    const api = createMockApi({ confirmMisses: 3 });
+    const client = new NowTempMail({ apiKey: MOCK_KEY, fetch: api.fetch });
+    await expect(createFixtureMailbox(client, { requireReady: true }))
+      .rejects.toBeInstanceOf(MailboxNotReadyError);
+    expect(api.state.mailboxes.size).toBe(0);
+    expect(api.state.mailboxesToday).toBe(1); // deletion cannot refund the quota
+    expect(api.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(api.requests.filter((r) => r.method === "DELETE")).toHaveLength(1);
+  });
+
+  it("cleans up a branded error without requiring the same class identity", async () => {
+    const api = createMockApi();
+    const client = new NowTempMail({ apiKey: MOCK_KEY, fetch: api.fetch });
+    let deleted = false;
+    const error = Object.assign(new NowTempMailError("mailbox_not_ready", "unconfirmed"), {
+      mailbox: { delete: async () => { deleted = true; } },
+    });
+    client.mailboxes.create = async () => { throw error; };
+    await expect(createFixtureMailbox(client, {})).rejects.toBe(error);
+    expect(deleted).toBe(true);
+  });
+
+  it("retains the original readiness failure when cleanup also fails", async () => {
+    const api = createMockApi({ confirmMisses: 3 });
+    const client = new NowTempMail({
+      apiKey: MOCK_KEY,
+      fetch: async (input, init) => init?.method === "DELETE"
+        ? new Response(null, { status: 404 })
+        : api.fetch(input, init),
+    });
+    await expect(createFixtureMailbox(client, { requireReady: true }))
+      .rejects.toBeInstanceOf(MailboxNotReadyError);
+    expect(api.state.mailboxes.size).toBe(1);
+  });
+});
 
 describe("TestInbox", () => {
   const NOW_SEC = 1_786_097_700;
@@ -306,6 +363,15 @@ describe("TestInbox", () => {
     await expect(inbox.waitForCode()).resolves.toBe("222222");
   });
 
+  it("excludes the same-second baseline even when the test has not triggered mail yet", async () => {
+    api.deliver(mailbox.address, { verificationCodes: ["111111"], receivedAt: NOW_SEC });
+    const baseline = await mailbox.snapshotMessageIds();
+    const inbox = new TestInbox(mailbox, { ...ctx, baseline });
+    await expect(inbox.waitForCode({ timeoutMs: 120 })).rejects.toMatchObject({ code: "timeout" });
+    api.deliver(mailbox.address, { verificationCodes: ["222222"], receivedAt: NOW_SEC });
+    await expect(inbox.waitForCode()).resolves.toBe("222222");
+  });
+
   it("lets an explicit `after` beat the watermark", async () => {
     api.deliver(mailbox.address, {
       verificationCodes: ["111111"],
@@ -347,8 +413,11 @@ describe("TestInbox", () => {
     expect(attachments[0]?.name).toBe("nowtempmail-message.json");
     const payload = JSON.parse(attachments[0]?.body ?? "{}");
     expect(payload.redacted).toBe(true);
-    expect(payload.subject).toBe("Confirm your sign-in");
-    expect(payload.verificationCodes).toEqual(["555555"]);
+    expect(payload.subject).toBe("[redacted]");
+    expect(payload.verificationCodes).toEqual([]);
+    expect(payload.verificationCodeCount).toBe(1);
+    expect(attachments[0]?.body).not.toContain("555555");
+    expect(attachments[0]?.body).not.toContain("no-reply@acme.test");
     expect(attachments[0]?.body).not.toContain("SUPERSECRETTOKEN");
   });
 

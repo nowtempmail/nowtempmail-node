@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-31
+
+- Opt into a confirmed readable mailbox with `requireReady`; the typed failure carries the known mailbox for cleanup. Default behavior is unchanged.
+- Capture existing IDs before sending mail; shared Playwright inboxes use this baseline to distinguish arrivals in the same second. Late unrelated mail still needs correlation or an isolated inbox.
+- SDK-created Playwright report attachments no longer include OTPs, headers, message IDs, bodies or URLs by default.
+- Check actual installed tarballs (ESM, CommonJS, optional integration exports, CLI and TypeScript) in the release verification gate.
+- Update affected development dependencies after a lockfile audit; maintain patch-release MCP peer compatibility and document the tested optional peer version and older-version advisory risk. Core remains free of runtime dependencies.
+
 ## [0.1.4] - 2026-08-30
 
 Development toolchain only. **No change to what this package ships** — the

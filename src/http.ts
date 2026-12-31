@@ -39,7 +39,7 @@ import type { MeteringSnapshot, ProblemCode, WireProblem } from "./types.js";
  * two disagree, which is the only thing keeping them honest. npm versions are
  * immutable, so a wrong value here is wrong forever on that release.
  */
-export const VERSION = "0.1.4";
+export const VERSION = "0.1.5";
 
 /**
  * The shape `X-Request-Id` must have. Deliberately narrow: the value is echoed
@@ -632,7 +632,18 @@ async function readSuccess<T>(
     return new Uint8Array(buffer) as unknown as T;
   }
   if (response.status === 204) return undefined as T;
-  const text = await response.text();
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (cause) {
+    // In particular, a metered POST may have succeeded before its response
+    // stream is interrupted. Retain the 2xx status for ambiguity handling.
+    throw new InternalError(
+      "internal_error",
+      `${ctx.method} ${ctx.path} returned HTTP ${response.status} but the response body could not be read.`,
+      { status: response.status, requestId: ctx.requestId, method: ctx.method, path: ctx.path, cause },
+    );
+  }
   if (!text) return undefined as T;
   try {
     return JSON.parse(text) as T;

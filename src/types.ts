@@ -196,6 +196,8 @@ export interface Domain {
 /* -------------------------------------------------------------------------- */
 
 export interface CreateMailboxParams {
+  /** SDK-only. Throw MailboxNotReadyError if creation succeeds but the confirming read never succeeds. */
+  requireReady?: boolean;
   /**
    * A bare local part (`my-signup-test`) or a full address — everything from
    * the first `@` on is discarded. Requires `plan.customAddress`.

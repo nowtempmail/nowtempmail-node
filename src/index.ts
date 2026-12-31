@@ -58,6 +58,7 @@ export {
   InvalidRequestError,
   KeyRevokedError,
   MailboxMayExistError,
+  MailboxNotReadyError,
   NotFoundError,
   NowTempMailError,
   OriginNotAllowedError,

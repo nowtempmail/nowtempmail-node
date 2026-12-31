@@ -44,6 +44,8 @@ export interface MessageFilter {
   after?: Date;
   /** Shorthand for `after = now`. For resend flows, where the stale code is the bug. */
   ignoreExisting?: boolean;
+  /** IDs captured by snapshotMessageIds() before the triggering action. */
+  excludeMessageIds?: Iterable<string>;
   match?(m: MessageSummary): boolean;
   /** Default 60_000. */
   timeoutMs?: number;
@@ -243,6 +245,19 @@ export class Mailbox {
   };
 
   /**
+   * Capture existing message IDs before triggering a mail-producing action.
+   * Use the result as `excludeMessageIds` for a wait to distinguish messages
+   * with identical receivedAt timestamps. Like history pagination, this is
+   * not an atomic snapshot of a growing mailbox: await it before triggering,
+   * and use a correlation predicate or isolated mailbox for late unrelated mail.
+   */
+  async snapshotMessageIds(): Promise<ReadonlySet<string>> {
+    const ids = new Set<string>();
+    for await (const message of this.messages.list({ limit: 100 })) ids.add(message.id);
+    return ids;
+  }
+
+  /**
    * Wait for a matching message and resolve with the full message, bodies
    * included. Polls page one and dedupes by id.
    *
@@ -315,6 +330,7 @@ export class Mailbox {
     const after = highWaterMark(filter, this.createdAt);
     const signal = filter.signal;
 
+    const excluded = new Set(filter.excludeMessageIds);
     const seen = new Set<string>();
     let messagesSeen = 0;
 
@@ -344,6 +360,7 @@ export class Mailbox {
           if (seen.has(message.id)) continue;
           seen.add(message.id);
           messagesSeen++;
+          if (excluded.has(message.id)) continue;
           if (message.receivedAt.getTime() < after) continue;
           if (!matches(message, filter)) continue;
           const value = pick(message);

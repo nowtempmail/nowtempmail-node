@@ -1,6 +1,6 @@
 {
   "name": "nowtempmail",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Disposable mailboxes and OTP codes for your tests. Verification codes are extracted server-side, so there is no regex to write.",
   "license": "MIT",
   "author": "NowTempMail",
@@ -99,8 +99,10 @@
     "size": "node scripts/check-size.mjs",
     "spec:vendor": "node scripts/vendor-spec.mjs",
     "spec:drift": "node scripts/check-spec-drift.mjs",
-    "verify": "npm run typecheck && npm run build && npm run test && npm run lint:package && npm run size",
-    "prepublishOnly": "npm run verify"
+    "verify": "npm run typecheck && npm run build && npm run test && npm run test:fixtures && npm run test:packed && npm run lint:package && npm run size",
+    "prepublishOnly": "npm run verify",
+    "test:packed": "node scripts/test-packed.mjs",
+    "test:fixtures": "playwright test test/integrations/playwright-fixture.spec.ts --workers=1 --output=node_modules/.cache/ntm-playwright"
   },
   "peerDependencies": {
     "@modelcontextprotocol/sdk": ">=1.0.0",
@@ -116,13 +118,13 @@
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.2",
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@playwright/test": "^1.49.0",
     "@types/node": "^22.10.0",
     "publint": "^0.3.0",
     "tsup": "^8.3.5",
     "typescript": "^5.7.2",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "esbuild": "^0.28.2"

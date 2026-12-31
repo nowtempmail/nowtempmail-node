@@ -213,6 +213,28 @@ describe("waitForCode", () => {
     await expect(mailbox.waitForCode({ ...FAST, ignoreExisting: true })).resolves.toBe("222222");
   });
 
+  it("captures existing IDs before a trigger, excluding the old code at the same timestamp", async () => {
+    const { api, mailbox } = await withMailbox();
+    const receivedAt = secondsAgo(0);
+    api.deliver(mailbox.address, { verificationCodes: ["111111"], receivedAt });
+    const excludeMessageIds = await mailbox.snapshotMessageIds();
+    expect(excludeMessageIds.size).toBe(1);
+    await expect(mailbox.waitForCode({ ...FAST, excludeMessageIds })).rejects.toMatchObject({
+      code: "timeout",
+    });
+    api.deliver(mailbox.address, { verificationCodes: ["222222"], receivedAt });
+    await expect(mailbox.waitForCode({ ...FAST, excludeMessageIds })).resolves.toBe("222222");
+    const message = await mailbox.waitForMessage({ ...FAST, excludeMessageIds });
+    expect(message.verificationCodes).toEqual(["222222"]);
+  });
+
+  it("captures IDs across all history pages", async () => {
+    const { api, mailbox } = await withMailbox();
+    const ids = new Set<string>();
+    for (let i = 0; i < 152; i++) ids.add(api.deliver(mailbox.address).id);
+    expect(await mailbox.snapshotMessageIds()).toEqual(ids);
+  });
+
   it("honours an explicit `after`", async () => {
     const { api, mailbox } = await withMailbox();
     api.deliver(mailbox.address, { verificationCodes: ["333333"], receivedAt: secondsAgo(600) });

@@ -13,7 +13,7 @@ import { MOCK_KEY, createMockApi } from "../helpers/mock-api.js";
 import type { MockApiOptions } from "../helpers/mock-api.js";
 import { NowTempMail } from "../../src/client.js";
 import { Mailbox } from "../../src/mailbox.js";
-import { NotFoundError } from "../../src/errors.js";
+import { MailboxNotReadyError, NotFoundError } from "../../src/errors.js";
 
 function setup(options: MockApiOptions = {}) {
   // Pin the mock clock to the real one. Its default is a fixed instant that has
@@ -102,6 +102,96 @@ describe("create-then-confirm", () => {
     expect(mailbox.domain).toBe("allogebra.com");
     expect(mailbox.expiresAt.getTime() - mailbox.createdAt.getTime()).toBe(86_400_000);
     expect(api.state.mailboxes.has(mailbox.address)).toBe(true);
+  });
+
+  it("strict readiness is SDK-only and succeeds when readability is confirmed", async () => {
+    const { api } = setup({ confirmMisses: 1 });
+    let body: unknown;
+    const client = new NowTempMail({
+      apiKey: MOCK_KEY,
+      fetch: async (input, init) => {
+        if (init?.method === "POST") body = JSON.parse(String(init.body));
+        return api.fetch(input, init);
+      },
+    });
+    const mailbox = await client.mailboxes.create({ requireReady: true });
+    expect(mailbox.confirmed).toBe(true);
+    expect(body).toEqual({});
+    expect(api.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+  });
+
+  it("strict readiness failure retains the created handle without another POST", async () => {
+    const { api, ntm } = setup({ confirmMisses: 3 });
+    let failure: unknown;
+    try {
+      await ntm.mailboxes.create({ requireReady: true });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(MailboxNotReadyError);
+    const error = failure as MailboxNotReadyError;
+    expect(error.code).toBe("mailbox_not_ready");
+    expect(error.retryable).toBe(false);
+    expect(error.mailbox.address).toBe(error.address);
+    expect(error.mailbox.confirmed).toBe(false);
+    expect(JSON.stringify(error)).not.toContain(error.address);
+    expect(JSON.stringify(error)).not.toContain(MOCK_KEY);
+    expect(JSON.stringify(error)).not.toContain('"mailbox":');
+    expect(api.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(api.requests.filter((r) => r.method === "GET")).toHaveLength(3);
+    await error.mailbox.refresh();
+    expect(error.mailbox.confirmed).toBe(true);
+    await error.mailbox.delete();
+    expect(api.state.mailboxes.has(error.address)).toBe(false);
+  });
+
+  it.each([
+    ["malformed JSON", () => new Response("{", { status: 201 })],
+    ["empty response", () => new Response("", { status: 201 })],
+    ["incomplete record", () => Response.json({ address: "known@example.test" }, { status: 201 })],
+    ["null record", () => Response.json(null, { status: 201 })],
+    ["interrupted stream", () => new Response(new ReadableStream({
+      start(controller) { controller.error(new DOMException("stream aborted", "AbortError")); },
+    }), { status: 201 })],
+  ] as const)("treats a successful create with %s as potentially metered", async (_, response) => {
+    const { api } = setup();
+    const ntm = new NowTempMail({
+      apiKey: MOCK_KEY,
+      fetch: async (input, init) => {
+        const original = await api.fetch(input, init);
+        return init?.method === "POST" ? response() : original;
+      },
+    });
+    await expect(ntm.mailboxes.create()).rejects.toMatchObject({
+      code: "mailbox_may_exist",
+      retryable: false,
+    });
+    expect(api.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(api.requests.filter((r) => r.method === "GET")).toHaveLength(0);
+    expect(api.state.mailboxes.size).toBe(1);
+  });
+
+  it.each([
+    ["204", () => new Response(null, { status: 204 })],
+    ["empty JSON object", () => Response.json({})],
+    ["other address", (body: unknown) => Response.json({
+      ...(body as object), address: "someone-else@example.test",
+    })],
+    ["invalid fields", (body: unknown) => Response.json({
+      ...(body as object), messageCount: "0",
+    })],
+  ] as const)("rejects an invalid confirming read (%s)", async (_, transform) => {
+    const { api } = setup();
+    const ntm = new NowTempMail({
+      apiKey: MOCK_KEY,
+      fetch: async (input, init) => {
+        const response = await api.fetch(input, init);
+        return init?.method === "GET" ? transform(await response.json()) : response;
+      },
+    });
+    await expect(ntm.mailboxes.create({ requireReady: true })).rejects.toBeInstanceOf(MailboxNotReadyError);
+    expect(api.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(api.requests.filter((r) => r.method === "GET")).toHaveLength(3);
   });
 
   it("populates every field POST reports", async () => {

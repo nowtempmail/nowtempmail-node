@@ -20,7 +20,9 @@
 import {
   BrowserUseRefusedError,
   ConfigError,
+  InternalError,
   MailboxMayExistError,
+  MailboxNotReadyError,
   NowTempMailError,
 } from "./errors.js";
 import { Http, VERSION, sleep } from "./http.js";
@@ -134,7 +136,10 @@ export class NowTempMail {
      * The confirming `GET` runs up to three times, 400ms apart. If none of them
      * succeeds the handle still resolves, with `confirmed: false` — a working
      * mailbox with a slow read is far better than a thrown error over a mailbox
-     * that exists and has already cost quota.
+     * that exists and has already cost quota. Opt into strict readiness with
+     * `requireReady: true`: the same confirming reads run, but failure throws
+     * `MailboxNotReadyError` with the known handle. This confirms API
+     * readability, not external email delivery.
      *
      * **This call is never retried.** It is the only endpoint that consumes
      * daily quota and the API has no idempotency key, so a transport failure
@@ -155,18 +160,27 @@ export class NowTempMail {
           body,
           retry: false,
         });
+        if (!isMailboxCreated(res.data)) {
+          throw new InternalError(
+            "internal_error",
+            "Mailbox creation returned a successful status without a complete mailbox response.",
+            { status: res.status, requestId: res.requestId, method: "POST", path: "/v1/mailboxes" },
+          );
+        }
         created = res.data;
       } catch (err) {
         // The request went out. Whether it landed is unknowable from here, and
         // guessing wrong costs a mailbox out of a 50/day budget.
-        if (NowTempMailError.is(err) && err.code === "connection_error") {
+        if (NowTempMailError.is(err) &&
+          (err.code === "connection_error" ||
+            (err.status !== undefined && err.status >= 200 && err.status < 300))) {
           throw new MailboxMayExistError(err);
         }
         throw err;
       }
 
       const confirmation = await this.#confirm(created.address);
-      return new Mailbox(this.#http, {
+      const mailbox = new Mailbox(this.#http, {
         address: created.address,
         domain: created.domain,
         createdAt: new Date(created.createdAt * 1000),
@@ -181,6 +195,8 @@ export class NowTempMail {
             : null,
         confirmed: confirmation !== null,
       });
+      if (params.requireReady && !mailbox.confirmed) throw new MailboxNotReadyError(mailbox);
+      return mailbox;
     },
 
     /**
@@ -309,10 +325,11 @@ export class NowTempMail {
         // retry:false — the attempt loop here *is* the retry policy, and a
         // nested one would make the number of requests unpredictable.
         const res = await this.#http.request<WireMailbox>({ method: "GET", path, retry: false });
-        return res.data;
+        if (isConfirmedMailbox(res.data, address)) return res.data;
       } catch {
-        if (attempt < CONFIRM_ATTEMPTS) await sleep(CONFIRM_DELAY_MS);
+        // Transport and unsuccessful response: consume this confirmation attempt.
       }
+      if (attempt < CONFIRM_ATTEMPTS) await sleep(CONFIRM_DELAY_MS);
     }
     return null;
   }
@@ -321,6 +338,42 @@ export class NowTempMail {
 /* -------------------------------------------------------------------------- */
 /* Option resolution                                                          */
 /* -------------------------------------------------------------------------- */
+
+/** Guard successful HTTP responses before accepting them as usable mailbox handles. */
+function isMailboxRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null &&
+    !Array.isArray(value);
+}
+
+function isNonnegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isEpochSecond(value: unknown): value is number {
+  return isNonnegativeInteger(value) && value <= 8_640_000_000_000;
+}
+
+function isMailboxMetadata(value: unknown): value is Record<string, unknown> & {
+  address: string; createdAt: number; expiresAt: number; messageCount: number;
+} {
+  return isMailboxRecord(value) &&
+    typeof value.address === "string" && /^[^@\s]+@[^@\s]+$/.test(value.address) &&
+    isEpochSecond(value.createdAt) && isEpochSecond(value.expiresAt) &&
+    value.expiresAt >= value.createdAt && isNonnegativeInteger(value.messageCount);
+}
+
+function isMailboxCreated(value: unknown): value is WireMailboxCreated {
+  return isMailboxMetadata(value) && typeof value.domain === "string" &&
+    value.address.toLowerCase().endsWith("@" + value.domain.toLowerCase()) &&
+    isNonnegativeInteger(value.ttlSeconds) && typeof value.reserved === "boolean" &&
+    (value.webhookUrl === null || typeof value.webhookUrl === "string");
+}
+
+function isConfirmedMailbox(value: unknown, address: string): value is WireMailbox {
+  return isMailboxMetadata(value) &&
+    value.address.toLowerCase() === address.toLowerCase() &&
+    (value.lastMessageAt === null || isEpochSecond(value.lastMessageAt));
+}
 
 /** NOT `api.nowtempmail.com` — that hostname is unconfirmed and may not resolve. */
 export const DEFAULT_BASE_URL = "https://nowtempmail.com";

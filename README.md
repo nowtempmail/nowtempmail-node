@@ -82,17 +82,21 @@ test("a new user verifies their email address", async ({ page, inbox }) => {
 
 **A shared mailbox fills up, and that is the one reason not to share one indefinitely.** Every mailbox has a per-inbox message cap — 50 on Free, 200 on Starter, 1,000 on Scale — and once a mailbox has received that many, further mail is **dropped, not rejected**: no error, no header, nothing in `/v1` that says so. See [Rate limits and quota](#rate-limits-and-quota). The `inbox` fixture is exactly the thing that accumulates, because every test in the worker sends to it, and deleting messages does not free capacity — the counter is of mail received, not mail held. When it fills, `waitForCode()` times out with `messagesSeen > 0`, which is the least debuggable outcome available.
 
-Watch `inbox.messageCount` (or page through `inbox.messages`) if a worker runs hundreds of mail-sending tests, and use `freshInbox` — or a second mailbox from the `ntm` fixture — for the tests that generate the most mail. Sharding across Playwright workers helps on its own: each worker gets its own `inbox`.
+`messageCount` reflects the last fetch — call `refresh()` to update it. Watch `inbox.messageCount` (or page through `inbox.messages`) if a worker runs hundreds of mail-sending tests, and use `freshInbox` — or a second mailbox from the `ntm` fixture — for the tests that generate the most mail. Sharding across Playwright workers helps on its own: each worker gets its own `inbox`.
 
 ### Watermarking
 
-A shared mailbox means test #7 could resolve with the code test #3 triggered, and the suite would go green while testing nothing. So `waitForCode()` and `waitForMessage()` default the filter's `after` to a per-test watermark, re-stamped by an auto fixture at the start of every test. You do not need `ignoreExisting`.
+The shared `inbox` fixture snapshots IDs already in the mailbox before the test uses it and combines them with a time boundary. A new message can have **the same timestamp** as a previous test's message and still match. After the shared mailbox is first used, setup reads its history (up to 100 summaries per API request) before every subsequent test in that worker, even tests not using the inbox. Use `freshInbox` alone for isolation without that shared-history cost. An explicit `after` or `ignoreExisting` overrides the fixture's default filter.
 
-The watermark is the test's start instant **minus a 1s skew, floored to the second**. Both halves matter: `receivedAt` on the wire is second-granular and a CI runner's clock is not the API's clock, so a watermark placed at exactly the start instant can sit *after* the timestamp of mail that test caused — which surfaces as a timeout with `messagesSeen > 0`, the least debuggable outcome available.
+For plain Node or a second send in the same test, capture the IDs **before** triggering your application:
 
-**The honest caveat:** two tests in one file that trigger mail from the same sender inside the same second can still collide, because a 1s window cannot separate them. Disambiguate on content when that is possible — add `from` or `subject` to the filter. An explicit `after`, or `ignoreExisting: true`, still wins over the watermark.
+```ts
+const excludeMessageIds = await inbox.snapshotMessageIds();
+await resendFromMyApp(inbox.address);
+const code = await inbox.waitForCode({ excludeMessageIds, subject: "Your sign-in code" });
+```
 
-`freshInbox` needs none of this: its watermark is the mailbox's own `createdAt`, because every message in it belongs to that test by construction.
+A baseline cannot distinguish an unrelated message delivered *after* the snapshot. For overlapping sends, filter on a unique test reference in the subject with `match`, or use an isolated `freshInbox`. A timestamp by itself is not a reliable resend boundary.
 
 ### Configuration
 
@@ -103,7 +107,7 @@ Reads `NTM_API_KEY` from the environment. Everything else goes through `ntmOptio
 test.use({ ntmOptions: { timeoutMs: 45_000, mailbox: { ttlSeconds: 3_600 } } });
 ```
 
-On a match the fixtures attach what they saw to the Playwright report, **redacted by default**: subject, sender, `receivedAt`, the extracted codes, and counts of the links and body characters withheld. `ntmOptions.attachBody: true` adds bodies and link URLs. Think before you turn that on — a trace is zipped into a CI artifact, downloaded by anyone with repo read access, and pasted into issues, and a password-reset link inside one is a live credential with a working expiry. The codes are attached deliberately: a verification code is single-use and already spent by the time anyone reads the trace, and it is the one value you cannot debug an OTP flow without.
+By default the SDK’s own report attachments contain timestamps and counts, not sender, subject, message ID, OTP, body or links. The existing `ntmOptions.attachBody: true` opts into sensitive message contents for local troubleshooting; leave it off for shared artifacts. This does not redact your own logs, screenshots, browser traces or assertions.
 
 `@playwright/test` is an optional peer, loaded lazily. Importing this module in a project that never installed it does not throw; the error arrives, explaining itself, only when a fixture is used. `playwrightAvailable` is exported for diagnostics.
 
@@ -305,9 +309,11 @@ console.log(message.code);
 
 Delivery: 10s timeout per attempt, redirects **not** followed, retried with jitter to a 5-minute ceiling, auto-disabled after 20 consecutive failed attempts (retries count; any 2xx resets the streak). Endpoint health lives on `ntm.me()` under `webhookEndpoints` — check `disabledReason` there first when deliveries go quiet, because it is the only place the auto-disable decision is visible, and nothing re-enables an endpoint on its own. `ntm.webhooks.test()` queues a real signed delivery through the identical path — same queue, same signer, same guard — so you can prove your verifier works before real mail depends on it. Tell a test event apart by the `test_` prefix on `data.messageId`; there is no message behind it and fetching it returns 404.
 
-The signing secret (`whsec_…`) is per API key and minted alongside it. **It is shown once, on the screen that creates the key, and never again** — the same screen as the key itself, and subject to the same rule. No `/v1` response carries it and nothing in the developer portal reads it back, so store it wherever you stored the key, at the moment you store the key. If you no longer have it, create a new key or ask support; there is nowhere to look it up.
+The signing secret (`whsec_…`) is per API key and minted alongside it. **It is shown once when you create the key in the developer portal — store it with the key in your secret manager.** No `/v1` response carries it. If it ever rotates, accept both the old and the new secret during the overlap so no deliveries fail verification.
 
 ## MCP
+
+**Optional-peer security note:** the MCP integration retains its existing peer range in 0.1.5 for patch compatibility. Users of the optional peer should update `@modelcontextprotocol/sdk` to a supported, audited release (1.32.3 is the version tested by this release), and audit their own lockfile; older versions can retain known advisories. The core SDK does not install the MCP peer.
 
 `nowtempmail mcp` exposes the mailbox as tools to an MCP client, so an agent can sign itself up for things.
 
@@ -316,7 +322,7 @@ The signing secret (`whsec_…`) is per API key and minted alongside it. **It is
   "mcpServers": {
     "nowtempmail": {
       "command": "npx",
-      "args": ["-y", "nowtempmail@0.1.1", "mcp"],
+      "args": ["-y", "nowtempmail@0.1.4", "mcp"],
       "env": { "NTM_API_KEY": "${NTM_API_KEY}" }
     }
   }
@@ -327,7 +333,7 @@ The signing secret (`whsec_…`) is per API key and minted alongside it. **It is
 
 ```jsonc
 // Equivalent, for anyone who wants the bin rather than the subcommand.
-"args": ["-y", "-p", "nowtempmail@0.1.1", "nowtempmail-mcp"]
+"args": ["-y", "-p", "nowtempmail@0.1.4", "nowtempmail-mcp"]
 ```
 
 Both forms run the same server. `nowtempmail mcp --help` and `nowtempmail mcp --version` print the server's own help and version and exit immediately, without opening a transport or needing a key — which makes them the smoke test to run when a client reports the server as unhealthy.
@@ -347,7 +353,7 @@ The default surface deliberately returns **no message bodies, no HTML and no lin
 
 `read_message` is registered only when the server is started with `--allow-body-read`. HTML is stripped to text, and the `From` header, the `Subject` header and the body are truncated **together** at 2000 characters — the headers are inside the budget, not additional to it — then fenced in an explicit untrusted-content block.
 
-Flags: `--allow-body-read`, `--max-mailboxes <n>` (default 10), `--base-url <url>`, `-h` / `--help`, `-v` / `--version`. They go after the subcommand — `nowtempmail mcp --allow-body-read --max-mailboxes 5` — and reach the server untouched, which in a client config means `"args": ["-y", "nowtempmail@0.1.1", "mcp", "--allow-body-read"]`. The mailbox cap is per server process — mailbox creation is the only quota-consuming call and deletion never refunds it, so the cap is what stops a looping agent from spending a whole day's allowance in a minute. Raising it means restarting the server, which is the point.
+Flags: `--allow-body-read`, `--max-mailboxes <n>` (default 10), `--base-url <url>`, `-h` / `--help`, `-v` / `--version`. They go after the subcommand — `nowtempmail mcp --allow-body-read --max-mailboxes 5` — and reach the server untouched, which in a client config means `"args": ["-y", "nowtempmail@0.1.4", "mcp", "--allow-body-read"]`. The mailbox cap is per server process — mailbox creation is the only quota-consuming call and deletion never refunds it, so the cap is what stops a looping agent from spending a whole day's allowance in a minute. Raising it means restarting the server, which is the point.
 
 The key is read from `NTM_API_KEY` only and is never accepted as a flag. Once the transport is up, nothing but protocol frames go to stdout; diagnostics go to stderr.
 
@@ -403,6 +409,7 @@ try {
 | `timeout` | `TimeoutError` | — | A `waitFor*` gave up. Carries `messagesSeen`, `waitedMs`, `address` |
 | `connection_error` | `ConnectionError` | — | DNS, TLS, socket, or an aborted request |
 | `mailbox_may_exist` | `MailboxMayExistError` | — | Mailbox creation failed *after* the request was sent |
+| `mailbox_not_ready` | `MailboxNotReadyError` | — | `create({ requireReady: true })` made the mailbox but could not confirm it. Carries `.address` and `.mailbox` |
 | `browser_use_refused` | `BrowserUseRefusedError` | — | Constructed in a real browser |
 | `webhook_signature` | `WebhookSignatureError` | — | Digest did not verify, or is outside the tolerance window |
 | `webhook_config` | `WebhookConfigError` | — | The verifier was called with an unusable secret |
@@ -451,7 +458,7 @@ ntm.metering.rateLimit;  // { limit, remaining, reset } | null
 
 ## API reference
 
-`create()` does not resolve until one `GET /v1/mailboxes/{address}` has confirmed the mailbox is readable, because the mail receiver drops inbound mail permanently if the mailbox is not yet readable. If confirmation does not land within three attempts the handle resolves anyway with `inbox.confirmed === false` — a working mailbox with a slow read beats a thrown error.
+`create()` performs a single creation request and then probes the new mailbox for readability. The default remains compatible: if the probes cannot confirm it, the returned handle has `confirmed === false`. In CI, call **`create({ requireReady: true })`** and trigger your app only after it returns. If confirmation fails after creation, `MailboxNotReadyError` (code `mailbox_not_ready`) carries the known `.address` and `.mailbox` for cleanup or a later `.refresh()`. Do not blindly create a replacement: the first mailbox already exists and was metered. Confirmation proves the API could read the mailbox, not that an external mail system will deliver a particular message.
 
 | Method | Endpoint |
 |---|---|
@@ -506,7 +513,7 @@ await inbox.waitForCode({
 });
 ```
 
-The high-water mark defaults to the mailbox's `createdAt`, not to when you called — mail can land before anyone is waiting for it, and a fixture that creates the mailbox in `beforeAll` would otherwise miss it. Use `ignoreExisting: true` on resend flows, where a stale code *is* the bug. (The Playwright fixtures handle this for you with a [per-test watermark](#watermarking).)
+The high-water mark defaults to the mailbox's `createdAt`, not to when you called — mail can land before anyone is waiting for it, and a fixture that creates the mailbox in `beforeAll` would otherwise miss it. For resend flows, capture `snapshotMessageIds()` before triggering the resend and pass it as `excludeMessageIds`. (The Playwright fixtures handle this for you with a [per-test watermark](#watermarking).)
 
 **A handle from `attach()` is the exception, and it matters.** It never talked to the API, so its `createdAt` reads as the epoch and the default mark accepts every message already in the inbox — including one from an hour ago. Always pass `after` or `ignoreExisting` when you attach.
 
